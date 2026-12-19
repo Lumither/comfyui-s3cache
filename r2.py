@@ -1,4 +1,4 @@
-"""In-process Cloudflare R2 / S3v4 uploader and presigned URL generator."""
+"""In-process Cloudflare R2 / S3v4 uploader, presigner, and upload relay."""
 import asyncio
 from datetime import datetime, timezone
 import hashlib
@@ -8,11 +8,13 @@ import logging
 import os
 from pathlib import Path
 import re
+import secrets
 import sqlite3
 import stat
 import time
 import tomllib
 from urllib.parse import quote, urlsplit
+import uuid
 
 import aiohttp
 from PIL import Image
@@ -38,6 +40,7 @@ MIN_ATTEMPT_TIMEOUT = 30.0
 MIN_RATE_BYTES_PER_SEC = 64 * 1024
 MAX_ATTEMPTS = 4
 PRESIGN_EXPIRES = 300
+MAX_PENDING_UPLOADS = 64
 RETRYABLE_STATUSES = (408, 425, 429, 500, 502, 503, 504)
 
 
@@ -113,15 +116,48 @@ def _read_regular_file(path: Path):
     return data, file_version(st)
 
 
-def _encode_preview(data: bytes, fmt: str, quality: int):
+def _is_opaque_rgb(path: Path) -> bool:
+    try:
+        with Image.open(path) as img:
+            return img.mode == "RGB" and "transparency" not in img.info
+    except OSError:
+        return False
+
+
+def _encode_preview(data: bytes, fmt: str, quality: int, drop_alpha: bool = False) -> bytes:
     with Image.open(BytesIO(data)) as img:
-        if fmt == "jpeg":
+        if fmt == "jpeg" or drop_alpha:
             img = img.convert("RGB")
         buf = BytesIO()
         save_kwargs = {"format": fmt.upper(), "quality": quality}
         if fmt == "webp":
             save_kwargs["method"] = 4
         img.save(buf, **save_kwargs)
+        return buf.getvalue()
+
+
+def _encode_channel_rgb(data: bytes) -> bytes:
+    with Image.open(BytesIO(data)) as img:
+        if img.mode == "RGBA":
+            r, g, b, _ = img.split()
+            rgb = Image.merge("RGB", (r, g, b))
+        else:
+            rgb = img.convert("RGB")
+        buf = BytesIO()
+        rgb.save(buf, format="WEBP", lossless=True, quality=75, method=4)
+        return buf.getvalue()
+
+
+def _encode_channel_alpha(data: bytes) -> bytes:
+    with Image.open(BytesIO(data)) as img:
+        if img.mode == "RGBA":
+            _, _, _, a = img.split()
+        else:
+            a = Image.new("L", img.size, 255)
+        alpha_img = Image.new("RGBA", img.size)
+        alpha_img.putalpha(a)
+        buf = BytesIO()
+        alpha_img.save(buf, format="PNG")
         return buf.getvalue()
 
 
@@ -137,19 +173,30 @@ def _prepare_payload(path: Path, kind: str, variant: str):
         key = f"comfyui/{kind}/{src_hash}{ext}"
         return ver, key, data, content_type
 
-    fmt, _, q_str = variant.partition(";")
-    quality = int(q_str) if q_str.isdigit() else 85
+    if variant == "channel:rgb":
+        encoded = _encode_channel_rgb(data)
+        key = f"comfyui/channel/{kind}/{src_hash}-rgb.webp"
+        return ver, key, encoded, "image/webp"
+
+    if variant == "channel:a":
+        encoded = _encode_channel_alpha(data)
+        out_hash = hashlib.sha256(encoded).hexdigest()
+        key = f"comfyui/channel/a/{out_hash}.png"
+        return ver, key, encoded, "image/png"
+
+    parts = variant.split(";")
+    fmt = parts[0] if parts[0] in ("webp", "jpeg") else "webp"
+    quality = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 85
     quality = max(1, min(100, quality))
-    if fmt not in ("webp", "jpeg"):
-        fmt = "webp"
-    # Avoid re-encoding if source is already a small webp and webp was requested.
-    if fmt == "webp" and ext == ".webp" and len(data) <= 512 * 1024:
+    drop_alpha = len(parts) > 2 and parts[2] == "rgb"
+    if fmt == "webp" and ext == ".webp" and not drop_alpha and len(data) <= 512 * 1024:
         encoded = data
     else:
-        encoded = _encode_preview(data, fmt, quality)
+        encoded = _encode_preview(data, fmt, quality, drop_alpha=drop_alpha)
     out_ext = ".jpg" if fmt == "jpeg" else ".webp"
     content_type = "image/jpeg" if fmt == "jpeg" else "image/webp"
-    key = f"comfyui/preview/{kind}/{src_hash}-{fmt}-{quality}{out_ext}"
+    suffix = "-rgb" if drop_alpha else ""
+    key = f"comfyui/preview/{kind}/{src_hash}-{fmt}-{quality}{suffix}{out_ext}"
     return ver, key, encoded, content_type
 
 
@@ -164,9 +211,11 @@ class R2Transport:
             "path TEXT NOT NULL, variant TEXT NOT NULL, version TEXT NOT NULL, key TEXT NOT NULL, "
             "PRIMARY KEY (path, variant))"
         )
+        self.db.execute("CREATE INDEX IF NOT EXISTS idx_objects_key ON objects(key)")
         self.db.commit()
         self.session: aiohttp.ClientSession | None = None
         self.inflight: dict[tuple[str, str, str], asyncio.Task] = {}
+        self.pending_uploads: dict[str, tuple[str, float]] = {}
         self.preview_sem = asyncio.Semaphore(3)
         self.original_sem = asyncio.Semaphore(1)
         self.bg_tasks: set[asyncio.Task] = set()
@@ -225,28 +274,26 @@ class R2Transport:
             headers["Connection"] = "close"
         return headers
 
-    def presign_get(self, key: str, download_name: str, expires: int = PRESIGN_EXPIRES, attachment: bool = False) -> str:
+    def _presign(self, method: str, key: str, extra_params: list[tuple[str, str]], expires: int) -> str:
         now = datetime.now(timezone.utc)
         amz_date = now.strftime("%Y%m%dT%H%M%SZ")
         date_stamp = now.strftime("%Y%m%d")
         scope = f"{date_stamp}/{self.cfg['region']}/s3/aws4_request"
         canonical_path = _encode_path(self.cfg["bucket"], key)
-        disp_type = "attachment" if attachment else "inline"
-        disposition = f"{disp_type}; filename*=UTF-8''" + quote(download_name, safe="")
         params = [
             ("X-Amz-Algorithm", "AWS4-HMAC-SHA256"),
             ("X-Amz-Credential", f"{self.cfg['access_key']}/{scope}"),
             ("X-Amz-Date", amz_date),
             ("X-Amz-Expires", str(expires)),
             ("X-Amz-SignedHeaders", "host"),
-            ("response-content-disposition", disposition),
+            *extra_params,
         ]
         encoded_params = sorted(
             (quote(k, safe="-_.~"), quote(v, safe="-_.~")) for k, v in params
         )
         canonical_query = "&".join(f"{k}={v}" for k, v in encoded_params)
         canonical_request = (
-            f"GET\n{canonical_path}\n{canonical_query}\n"
+            f"{method}\n{canonical_path}\n{canonical_query}\n"
             f"host:{self.cfg['host']}\n\nhost\nUNSIGNED-PAYLOAD"
         )
         string_to_sign = (
@@ -256,6 +303,65 @@ class R2Transport:
         sig_key = _sigv4_key(self.cfg["secret_key"], date_stamp, self.cfg["region"])
         signature = hmac.new(sig_key, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
         return f"{self.cfg['base_url']}{canonical_path}?{canonical_query}&X-Amz-Signature={signature}"
+
+    def presign_get(self, key: str, download_name: str, expires: int = PRESIGN_EXPIRES, attachment: bool = False) -> str:
+        disp_type = "attachment" if attachment else "inline"
+        disposition = f"{disp_type}; filename*=UTF-8''" + quote(download_name, safe="")
+        return self._presign("GET", key, [("response-content-disposition", disposition)], expires)
+
+    def presign_put(self, key: str, expires: int = PRESIGN_EXPIRES) -> str:
+        return self._presign("PUT", key, [], expires)
+
+    def create_upload_slot(self, ext: str) -> tuple[str, str, str]:
+        now = time.monotonic()
+        expired = [tok for tok, (_, exp) in self.pending_uploads.items() if exp < now]
+        for tok in expired:
+            del self.pending_uploads[tok]
+        if len(self.pending_uploads) >= MAX_PENDING_UPLOADS:
+            oldest = min(self.pending_uploads, key=lambda t: self.pending_uploads[t][1])
+            del self.pending_uploads[oldest]
+        safe_ext = ext.lower() if re.fullmatch(r"\.[a-z0-9]{1,8}", ext.lower()) else ".bin"
+        key = f"comfyui/uploads/{uuid.uuid4().hex}{safe_ext}"
+        token = secrets.token_urlsafe(24)
+        self.pending_uploads[token] = (key, now + PRESIGN_EXPIRES)
+        return token, key, self.presign_put(key, PRESIGN_EXPIRES)
+
+    async def fetch_uploaded(self, token: str) -> tuple[str, bytes] | None:
+        assert self.session is not None
+        entry = self.pending_uploads.pop(token, None)
+        if entry is None:
+            return None
+        key, expires_at = entry
+        if time.monotonic() > expires_at:
+            return None
+        url = self._presign("GET", key, [], 60)
+        started = time.monotonic()
+        timeout = aiohttp.ClientTimeout(total=120, connect=CONNECT_TIMEOUT, sock_connect=CONNECT_TIMEOUT, sock_read=30)
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            try:
+                async with self.session.get(url, timeout=timeout) as resp:
+                    if 200 <= resp.status < 300:
+                        if resp.content_length and resp.content_length > MAX_FILE_BYTES:
+                            return None
+                        data = await resp.read()
+                        if not 0 < len(data) <= MAX_FILE_BYTES:
+                            return None
+                        log.info(
+                            "[R2] relay.fetch key=%s bytes=%d elapsed_ms=%.0f retries=%d",
+                            key, len(data), (time.monotonic() - started) * 1000, attempt - 1,
+                        )
+                        return key, data
+                    if resp.status not in RETRYABLE_STATUSES:
+                        log.warning("[R2] relay.fetch_failed key=%s status=%d", key, resp.status)
+                        return None
+            except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+                log.warning(
+                    "[R2] relay.fetch_retry key=%s attempt=%d/%d error=%s",
+                    key, attempt, MAX_ATTEMPTS, type(exc).__name__,
+                )
+            if attempt < MAX_ATTEMPTS:
+                await asyncio.sleep(min(attempt, 3))
+        return None
 
     async def _put_once(self, key: str, data: bytes, content_type: str, force_close: bool):
         assert self.session is not None
@@ -321,8 +427,18 @@ class R2Transport:
             return row[1]
         return None
 
+    def _key_exists(self, key: str) -> bool:
+        return self.db.execute("SELECT 1 FROM objects WHERE key=? LIMIT 1", (key,)).fetchone() is not None
+
+    def record_uploaded(self, path: Path, variant: str, ver: str, key: str):
+        with self.db:
+            self.db.execute(
+                "INSERT OR REPLACE INTO objects VALUES (?, ?, ?, ?)",
+                (str(path), variant, ver, key),
+            )
+
     async def _upload_task(self, path: Path, name: str, kind: str, variant: str, ver: str, is_background: bool):
-        is_preview = variant != "original"
+        is_preview = variant != "original" and variant != "channel:rgb"
         if is_preview:
             self.active_previews += 1
             self.preview_idle.clear()
@@ -340,19 +456,16 @@ class R2Transport:
                 actual_ver, key, payload, content_type = prepared
                 if actual_ver != ver:
                     return None
-                ok = await self._put_with_retry(name, variant, key, payload, content_type)
-                if not ok:
-                    return None
+                if not self._key_exists(key):
+                    ok = await self._put_with_retry(name, variant, key, payload, content_type)
+                    if not ok:
+                        return None
                 try:
                     if file_version(path.lstat()) != ver:
                         return None
                 except OSError:
                     return None
-                with self.db:
-                    self.db.execute(
-                        "INSERT OR REPLACE INTO objects VALUES (?, ?, ?, ?)",
-                        (str(path), variant, ver, key),
-                    )
+                self.record_uploaded(path, variant, ver, key)
                 return key
         except (OSError, ValueError, sqlite3.Error) as exc:
             log.warning("[R2] publish.failed file=%r variant=%s error=%s", name, variant, type(exc).__name__)
@@ -403,6 +516,14 @@ class R2Transport:
             return None, "invalid_file"
         ver = file_version(st)
         key = self._lookup_cached(path, variant, ver)
+
+        # For channel=rgb on an already-opaque RGB image, reuse cached original on R2 with zero extra upload.
+        if key is None and variant == "channel:rgb":
+            orig_key = self._lookup_cached(path, "original", ver)
+            if orig_key is not None and await asyncio.to_thread(_is_opaque_rgb, path):
+                self.record_uploaded(path, variant, ver, orig_key)
+                key = orig_key
+
         if key is None:
             task = self._get_or_start_upload(path, name, kind, variant, ver, is_background=False)
             try:
@@ -413,7 +534,11 @@ class R2Transport:
                 return None, "upload_failed"
 
         download_name = path.name
-        if variant != "original":
+        if variant == "channel:a":
+            download_name = f"{path.stem}.png"
+        elif variant == "channel:rgb":
+            download_name = path.name if key.endswith(path.suffix.lower()) else f"{path.stem}.webp"
+        elif variant != "original":
             fmt = variant.partition(";")[0]
             ext = ".jpg" if fmt == "jpeg" else ".webp"
             download_name = f"{path.stem}{ext}"
