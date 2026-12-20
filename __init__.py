@@ -3,6 +3,7 @@ import asyncio
 import logging
 import os
 from pathlib import Path
+import re
 import time
 from urllib.parse import urlencode
 
@@ -24,6 +25,20 @@ WAIT_WINDOW = float(os.environ.get("COMFY_S3_WAIT_WINDOW", "75"))
 MAX_WAIT_HOPS = 2
 CONDITIONAL_HEADERS = ("If-None-Match", "If-Modified-Since", "If-Match", "If-Unmodified-Since")
 UPLOAD_TYPES = ("input", "temp", "output")
+HASHED_ASSET_RE = re.compile(
+    r"^/assets/.+-[A-Za-z0-9_-]{6,}\.(?:js|mjs|css|woff2?|ttf|eot|svg|json|wasm)(?:\.map)?$"
+)
+CACHEABLE_STATIC_EXTS = (".js", ".mjs", ".css", ".woff", ".woff2", ".ttf", ".eot", ".svg", ".wasm", ".map")
+COMPRESSIBLE_FILE_EXTS = (".js", ".mjs", ".css", ".html", ".json", ".svg", ".map", ".txt")
+COMPRESSIBLE_TYPES = (
+    "application/json",
+    "application/javascript",
+    "text/javascript",
+    "text/css",
+    "text/html",
+    "text/plain",
+    "image/svg+xml",
+)
 
 log = logging.getLogger("comfyui_s3_transport")
 _transport: R2Transport | None = None
@@ -361,8 +376,56 @@ def _register_upload_routes(routes):
         return web.json_response(resp)
 
 
+def _add_vary(response, token: str):
+    existing = response.headers.get("Vary")
+    if not existing:
+        response.headers["Vary"] = token
+    elif token.lower() not in (v.strip().lower() for v in existing.split(",")):
+        response.headers["Vary"] = f"{existing}, {token}"
+
+
+@web.middleware
+async def asset_cache_middleware(request, handler):
+    response = await handler(request)
+    if request.method != "GET" or response.status != 200 or request.path in VIEW_PATHS:
+        return response
+
+    path = request.path
+    lower_path = path.lower()
+    if isinstance(response, web.FileResponse):
+        if HASHED_ASSET_RE.match(path):
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        elif "Cache-Control" not in response.headers and lower_path.endswith(CACHEABLE_STATIC_EXTS):
+            # Override ComfyUI's default no-store so browsers revalidate via 304 Not Modified.
+            response.headers["Cache-Control"] = "no-cache"
+
+    if (
+        "gzip" not in request.headers.get("Accept-Encoding", "").lower()
+        or "Content-Encoding" in response.headers
+        or "Range" in request.headers
+    ):
+        return response
+
+    if isinstance(response, web.FileResponse):
+        # Avoid aiohttp's FileResponse gzip trailer bug when conditional headers turn into 304.
+        if (
+            "If-Modified-Since" not in request.headers
+            and "If-None-Match" not in request.headers
+            and lower_path.endswith(COMPRESSIBLE_FILE_EXTS)
+        ):
+            response.enable_compression()
+            _add_vary(response, "Accept-Encoding")
+    elif isinstance(response, web.Response):
+        if response.content_type in COMPRESSIBLE_TYPES and response.body and len(response.body) >= 1024:
+            response.enable_compression()
+            _add_vary(response, "Accept-Encoding")
+
+    return response
+
+
 if not args.disable_api_nodes:
     WEB_DIRECTORY = "./web"
     _register_upload_routes(PromptServer.instance.routes)
     PromptServer.instance.app.cleanup_ctx.append(_lifecycle)
+    PromptServer.instance.app.middlewares.append(asset_cache_middleware)
     PromptServer.instance.app.middlewares.append(r2_view_middleware)
